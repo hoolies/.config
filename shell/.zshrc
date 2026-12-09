@@ -413,6 +413,429 @@ _hoolies_hist_skip_unknown() {
 
 add-zsh-hook zshaddhistory _hoolies_hist_skip_unknown
 
+# Save relative paths as absolute paths. cd/pushd always resolve from the
+# directory you are in. Other commands do too when the word is a path.
+typeset -g _hoolies_cd_known=0
+typeset -g _hoolies_cd_pwd=
+typeset -g _hoolies_cd_old=
+typeset -g _hoolies_cd_result=
+typeset -g _hoolies_hist_rewriting=
+typeset -g _hoolies_hist_changed=0
+typeset -g -a _hoolies_cd_args
+
+_hoolies_cd_expand_home_tilde() {
+    emulate -L zsh
+    setopt EXTENDED_GLOB NO_NOMATCH
+    local a=$1
+    case $a in
+        '$HOME') print -r -- "$HOME" ;;
+        '$HOME'/*) print -r -- "$HOME/${a#\$HOME/}" ;;
+        '${HOME}') print -r -- "$HOME" ;;
+        '${HOME}'/*) print -r -- "$HOME/${a#\$\{HOME\}/}" ;;
+        '~') print -r -- "$HOME" ;;
+        '~'/*) print -r -- "$HOME/${a#\~/}" ;;
+        *) print -r -- "$a" ;;
+    esac
+}
+
+_hoolies_cd_clean() {
+    emulate -L zsh
+    setopt EXTENDED_GLOB
+    local dest=$1
+    [[ -n $dest ]] || return 1
+    dest=${dest//\/##/\/}
+    [[ $dest != / ]] && dest=${dest%/}
+    REPLY=$dest
+}
+
+_hoolies_cd_note_move() {
+    _hoolies_cd_clean "$1" || return 1
+    if [[ $_hoolies_cd_known == 1 ]]; then
+        _hoolies_cd_old=$_hoolies_cd_pwd
+    fi
+    _hoolies_cd_pwd=$REPLY
+    _hoolies_cd_known=1
+}
+
+_hoolies_cd_finish() {
+    _hoolies_cd_clean "$1" || return 1
+    _hoolies_cd_result=$REPLY
+    return 0
+}
+
+_hoolies_hist_simple_cd_args() {
+    emulate -L zsh
+    setopt EXTENDED_GLOB NO_NOMATCH
+    local line=$1 w
+    local -a words
+    [[ $line != *$'\n'* ]] || return 1
+    words=( ${(z)line} )
+    for w in "${words[@]}"; do
+        case $w in
+            '|'|'||'|'&&'|';'|'&'|'|&'|'('|')') return 1 ;;
+        esac
+    done
+    words=( ${(Q)words} )
+    while (( $#words )) && [[ $words[1] == [A-Za-z_][A-Za-z0-9_]#=* ]]; do
+        shift words
+    done
+    while (( $#words )) && [[ $words[1] == (command|builtin|noglob|nocorrect|exec|time) ]]; do
+        shift words
+        while (( $#words )) && [[ $words[1] == -[^-]* ]]; do
+            shift words
+        done
+    done
+    [[ ${words[1]-} == cd ]] || return 1
+    shift words
+    [[ ${words[1]-} == -- ]] && shift words
+    typeset -g -a _hoolies_cd_args
+    _hoolies_cd_args=( "${words[@]}" )
+    return 0
+}
+
+# Sets _hoolies_cd_result. Updates the tracked directory when the cd would
+# have succeeded. Relative names need _hoolies_cd_known and _hoolies_cd_pwd.
+_hoolies_cd_resolve_tracked() {
+    emulate -L zsh
+    setopt EXTENDED_GLOB NO_NOMATCH
+    local -a args
+    local token dest cand cur
+    args=( "${_hoolies_cd_args[@]}" )
+    while (( $#args )) && [[ $args[1] == -[qsLP]## ]]; do
+        shift args
+    done
+    if (( $#args == 0 )); then
+        dest=${HOME:A}
+        _hoolies_cd_note_move "$dest"
+        _hoolies_cd_finish "$dest"
+        return
+    fi
+    if (( $#args == 2 )); then
+        [[ $_hoolies_cd_known == 1 ]] || return 1
+        cur=${_hoolies_cd_pwd:a}
+        [[ $cur == *"$args[1]"* ]] || return 1
+        cand=${cur/$args[1]/$args[2]}
+        [[ -d $cand ]] || return 1
+        dest=${cand:A}
+        _hoolies_cd_note_move "$dest"
+        _hoolies_cd_finish "$dest"
+        return
+    fi
+    (( $#args == 1 )) || return 1
+    token=$(_hoolies_cd_expand_home_tilde "$args[1]") || return 1
+    if [[ $token == - ]]; then
+        [[ $_hoolies_cd_known == 1 && -n $_hoolies_cd_old && -d $_hoolies_cd_old ]] || return 1
+        dest=${_hoolies_cd_old:A}
+        _hoolies_cd_note_move "$dest"
+        _hoolies_cd_finish "$dest"
+        return
+    fi
+    if [[ $token == [+-]<-> || $token == \~<-> || $token == \~[+-]* ]]; then
+        return 1
+    fi
+    if [[ $token == /* ]]; then
+        if [[ -d $token ]]; then
+            dest=${token:A}
+            _hoolies_cd_note_move "$dest"
+        else
+            dest=${token:A}
+        fi
+        _hoolies_cd_finish "$dest"
+        return
+    fi
+    [[ $_hoolies_cd_known == 1 ]] || return 1
+    cand=${_hoolies_cd_pwd}/$token
+    if [[ -d $cand ]]; then
+        dest=${cand:A}
+        _hoolies_cd_note_move "$dest"
+    else
+        dest=${cand:A}
+    fi
+    _hoolies_cd_finish "$dest"
+}
+
+_hoolies_hist_note_up_cl() {
+    emulate -L zsh
+    setopt EXTENDED_GLOB NO_NOMATCH
+    local cmd=$1 w n dest i
+    local -a words
+    [[ $cmd != *$'\n'* ]] || return 1
+    words=( ${(z)cmd} )
+    for w in "${words[@]}"; do
+        case $w in
+            '|'|'||'|'&&'|';'|'&'|'|&'|'('|')') return 1 ;;
+        esac
+    done
+    words=( ${(Q)words} )
+    case ${words[1]-} in
+        up)
+            (( $#words <= 2 )) || return 0
+            [[ $_hoolies_cd_known == 1 ]] || return 0
+            n=1
+            if (( $#words == 2 )); then
+                [[ $words[2] == <-> ]] || return 0
+                n=$words[2]
+            fi
+            dest=$_hoolies_cd_pwd
+            for (( i = 0; i < n; i++ )); do
+                dest=${dest:h}
+            done
+            [[ -d $dest ]] && _hoolies_cd_note_move "${dest:A}"
+            return 0
+            ;;
+        cl)
+            shift words
+            [[ ${words[1]-} == -- ]] && shift words
+            typeset -g -a _hoolies_cd_args
+            _hoolies_cd_args=( "${words[@]}" )
+            _hoolies_cd_resolve_tracked
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Turn one path token into an absolute path. Already-absolute words are left
+# alone. A bare name is a path only when that file exists in $2.
+_hoolies_hist_abs_one() {
+    emulate -L zsh
+    setopt EXTENDED_GLOB NO_NOMATCH
+    local word=$1 base=$2 dest
+    [[ -n $word ]] || return 1
+    [[ $word == *[*?\[]* || $word == *://* ]] && return 1
+    case $word in
+        '$HOME') dest=$HOME ;;
+        '$HOME'/*) dest=$HOME/${word#\$HOME/} ;;
+        '${HOME}') dest=$HOME ;;
+        '${HOME}'/*) dest=$HOME/${word#\$\{HOME\}/} ;;
+        '~') dest=$HOME ;;
+        '~'/*) dest=$HOME/${word#\~/} ;;
+        /*) return 1 ;;
+        *)
+            [[ -n $base ]] || return 1
+            if [[ $word == *[[:space:]]* ]]; then
+                [[ -e $base/$word || -L $base/$word ]] || return 1
+            elif [[ $word == . || $word == .. || $word == ./* || $word == ../* || $word == */* ]]; then
+                :
+            elif [[ ! -e $base/$word && ! -L $base/$word ]]; then
+                return 1
+            fi
+            dest=$base/$word
+            ;;
+    esac
+    if [[ -e $dest || -L $dest ]]; then
+        dest=${dest:A}
+    else
+        dest=${dest:a}
+    fi
+    [[ $dest != / ]] && dest=${dest%/}
+    typeset -g _hoolies_hist_abs_out=$dest
+    return 0
+}
+
+# Rewrite path words in one command line. $2 is the directory those relative
+# paths were from. Empty $2 only expands ~ and $HOME.
+_hoolies_hist_abs_line() {
+    emulate -L zsh
+    setopt EXTENDED_GLOB NO_NOMATCH
+    local line=$1 base=$2 w raw flag val abs
+    local -a words out
+    local changed=0
+    words=( ${(z)line} )
+    (( $#words )) || return 1
+    for w in "${words[@]}"; do
+        raw=${(Q)w}
+        if [[ $raw == --*=* ]]; then
+            flag=${raw%%=*}
+            val=${raw#*=}
+            if _hoolies_hist_abs_one "$val" "$base"; then
+                abs="${flag}=${_hoolies_hist_abs_out}"
+                if [[ $abs != $raw ]]; then
+                    changed=1
+                    out+=( "${(q)abs}" )
+                    continue
+                fi
+            fi
+        elif [[ $raw == -[A-Za-z](/*|./*|../*) ]]; then
+            flag=${raw[1,2]}
+            val=${raw[3,-1]}
+            if _hoolies_hist_abs_one "$val" "$base"; then
+                abs="${flag}${_hoolies_hist_abs_out}"
+                if [[ $abs != $raw ]]; then
+                    changed=1
+                    out+=( "${(q)abs}" )
+                    continue
+                fi
+            fi
+        elif _hoolies_hist_abs_one "$raw" "$base"; then
+            if [[ $_hoolies_hist_abs_out != $raw ]]; then
+                changed=1
+                out+=( "${(q)_hoolies_hist_abs_out}" )
+                continue
+            fi
+        fi
+        out+=( "$w" )
+    done
+    (( changed )) || return 1
+    print -r -- "${(j: :)out}"
+}
+
+_hoolies_hist_write_entry() {
+    local tmp=$1 entry=$2 prefix cmd saved base
+    if [[ $entry == *$'\n'* || $entry != :\ <->:<->\;* ]]; then
+        print -r -- "$entry" >> "$tmp"
+        return 0
+    fi
+    prefix=${entry%%;*}
+    cmd=${entry#*;}
+    base=
+    [[ $_hoolies_cd_known == 1 ]] && base=$_hoolies_cd_pwd
+    _hoolies_hist_note_up_cl "$cmd"
+    if _hoolies_hist_simple_cd_args "$cmd" && _hoolies_cd_resolve_tracked; then
+        saved="cd -- ${(q)_hoolies_cd_result}"
+        if [[ $cmd != $saved ]]; then
+            _hoolies_hist_changed=1
+            print -r -- "${prefix};${saved}" >> "$tmp"
+            return 0
+        fi
+    elif saved=$(_hoolies_hist_abs_line "$cmd" "$base"); then
+        _hoolies_hist_changed=1
+        print -r -- "${prefix};${saved}" >> "$tmp"
+        return 0
+    fi
+    print -r -- "$entry" >> "$tmp"
+}
+
+_hoolies_hist_rewrite_cd_paths() {
+    emulate -L zsh
+    setopt EXTENDED_GLOB NO_NOMATCH LOCAL_TRAPS
+    local hist=${HISTFILE-}
+    [[ -n $hist && -f $hist && -w $hist ]] || return 0
+    local state=${hist}.abs-state
+    local size saved_size=0 saved_known=0 saved_pwd= start_at=0 full=1 prev
+    size=$(wc -c < "$hist")
+    size=${size//[[:space:]]/}
+    if [[ -r $state ]]; then
+        {
+            IFS= read -r saved_size || saved_size=0
+            IFS= read -r saved_known || saved_known=0
+            IFS= read -r saved_pwd || saved_pwd=
+        } < "$state"
+    fi
+    # Nothing new since the last pass.
+    if [[ $saved_size == "$size" ]]; then
+        return 0
+    fi
+    # Only the lines appended after the last pass. The directory at the
+    # end of that pass is where those commands started.
+    if [[ $saved_size == <-> && $saved_size -gt 0 && $saved_size -lt $size ]]; then
+        prev=$(dd if="$hist" bs=1 skip=$((saved_size - 1)) count=1 status=none 2>/dev/null || true)
+        if [[ $prev == $'\n' ]]; then
+            full=0
+            start_at=$saved_size
+            _hoolies_cd_known=$saved_known
+            _hoolies_cd_pwd=$saved_pwd
+        fi
+    fi
+    if (( full )); then
+        _hoolies_cd_known=0
+        _hoolies_cd_pwd=
+        _hoolies_cd_old=
+        start_at=0
+    fi
+    local tmp entry line merged
+    tmp=$(mktemp -- "${hist}.XXXXXX") || return 0
+    trap 'rm -f -- "$tmp"' EXIT
+    _hoolies_hist_changed=0
+    entry=
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ -n $entry && $line == :\ <->:<->\;* ]]; then
+            _hoolies_hist_write_entry "$tmp" "$entry"
+            entry=$line
+        elif [[ -z $entry ]]; then
+            entry=$line
+        else
+            entry+=$'\n'$line
+        fi
+    done < <(
+        if (( start_at > 0 )); then
+            dd if="$hist" bs=1 skip="$start_at" status=none 2>/dev/null
+        else
+            command cat -- "$hist"
+        fi
+    )
+    [[ -n $entry ]] && _hoolies_hist_write_entry "$tmp" "$entry"
+    if (( _hoolies_hist_changed )); then
+        if [[ ! -e ${hist}.pre-cd-abs ]]; then
+            cp -a -- "$hist" "${hist}.pre-cd-abs" || return 1
+        fi
+        if (( start_at > 0 )); then
+            merged=$(mktemp -- "${hist}.XXXXXX") || return 1
+            dd if="$hist" bs=1 count="$start_at" status=none 2>/dev/null > "$merged" || return 1
+            command cat -- "$tmp" >> "$merged" || return 1
+            mv -f -- "$merged" "$hist" || return 1
+        else
+            mv -f -- "$tmp" "$hist" || return 1
+        fi
+    fi
+    size=$(wc -c < "$hist")
+    size=${size//[[:space:]]/}
+    print -r -- "$size" >| "$state"
+    print -r -- "${_hoolies_cd_known:-0}" >> "$state"
+    print -r -- "${_hoolies_cd_pwd-}" >> "$state"
+    unset _hoolies_cd_known _hoolies_cd_pwd _hoolies_cd_old _hoolies_cd_result
+    _hoolies_cd_args=()
+}
+
+_hoolies_hist_cd_absolute() {
+    emulate -L zsh
+    setopt EXTENDED_GLOB NO_NOMATCH
+    [[ -n ${_hoolies_hist_rewriting-} ]] && return 0
+    local line=${1%$'\n'} abs saved token
+    if ! _hoolies_hist_simple_cd_args "$line"; then
+        saved=$(_hoolies_hist_abs_line "$line" "$PWD") || return 0
+        [[ $line == $saved ]] && return 0
+        typeset -g _hoolies_hist_rewriting=1
+        print -S -- "$saved"
+        _hoolies_hist_rewriting=
+        return 1
+    fi
+    _hoolies_cd_known=1
+    _hoolies_cd_pwd=$PWD
+    _hoolies_cd_old=${OLDPWD-}
+    if ! _hoolies_cd_resolve_tracked; then
+        if (( $#_hoolies_cd_args == 1 )); then
+            token=${_hoolies_cd_args[1]}
+            if [[ $token == [+-]<-> || $token == \~<-> || $token == \~[+-]* ]]; then
+                if [[ $token == \~* ]]; then
+                    token=$(print -r -- ${~token} 2>/dev/null) || return 0
+                    [[ -n $token ]] || return 0
+                fi
+                _hoolies_cd_result=$(
+                    builtin cd -q "$token" 2>/dev/null && builtin pwd -P
+                ) || return 0
+                [[ $_hoolies_cd_result != / ]] && _hoolies_cd_result=${_hoolies_cd_result%/}
+            else
+                return 0
+            fi
+        else
+            return 0
+        fi
+    fi
+    abs=$_hoolies_cd_result
+    [[ -n $abs ]] || return 0
+    saved="cd -- ${(q)abs}"
+    [[ $line == "$saved" ]] && return 0
+    typeset -g _hoolies_hist_rewriting=1
+    print -S -- "$saved"
+    _hoolies_hist_rewriting=
+    return 1
+}
+
+_hoolies_hist_rewrite_cd_paths
+add-zsh-hook zshaddhistory _hoolies_hist_cd_absolute
+
+
 # Tmux setting for remote servers
 # if [ -z "$TMUX" ]; then
 #     tmux attach -t devbox || tmux new -s devbox
